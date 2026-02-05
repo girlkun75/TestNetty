@@ -1,14 +1,16 @@
 package com.girlkun.servergame;
 
-import com.esotericsoftware.kryonet.Connection;
-import com.esotericsoftware.kryonet.Listener;
-import com.girlkun.network.io.Message;
+import com.girlkun.io.Message;
 import com.girlkun.logic.models.player.Player;
 import com.girlkun.logic.repositories.PlayerRepo;
 import com.girlkun.logic.server.io.DataNetwork;
 import com.girlkun.logic.server.io.TempDataClient;
 import com.girlkun.logic.server.workers.PoolExecutor;
 import com.girlkun.logic.services.AuthenticationService;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelHandler.Sharable;
+import java.net.InetSocketAddress;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -16,7 +18,8 @@ import java.util.concurrent.Executors;
  * @author ❤Girlkun75 nèk❤
  * @copyright ❤Trần Lại 752❤
  */
-public class ServerListener extends Listener {
+@Sharable
+public class ServerListener extends ChannelInboundHandlerAdapter {
 
     private final ServerGame serverGame;
     private final ExecutorService executorDisconnected = Executors.newFixedThreadPool(20);
@@ -26,15 +29,23 @@ public class ServerListener extends Listener {
     }
 
     @Override
-    public void connected(Connection connection) {
-        super.connected(connection);
+    public void channelActive(ChannelHandlerContext ctx) throws Exception {
+        // Tương đương với connected() trong KryoNet
+        super.channelActive(ctx);
+        
         try {
-            String ip = connection.getRemoteAddressTCP().getHostString();
+            String ip = getRemoteAddress(ctx);
             if (IpManager.isBanned(ip) || this.serverGame.isClosed() || IpManager.count(ip) >= Manager.gI().maxConnectPerIp) {
-                connection.close();
+                ctx.close();
                 return;
             }
-            connection.setObjectRepresent(new TempDataClient(ip));
+            
+            // Tạo TempDataClient và attach vào channel
+            TempDataClient tempDataClient = new TempDataClient(ip);
+            ctx.channel().attr(NettyConnection.ATTACHMENT_KEY).set(tempDataClient);
+            
+            // Thêm connection vào ClientManager
+            NettyConnection connection = new NettyConnection(ctx.channel());
             ClientManager.addConnection(connection);
             IpManager.addCountIp(ip);
         } catch (Exception e) {
@@ -43,46 +54,72 @@ public class ServerListener extends Listener {
     }
 
     @Override
-    public void received(final Connection connection, final Object object) {
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        // Tương đương với received() trong KryoNet
         try {
-            String ip = connection.getRemoteAddressTCP().getHostString();
-            if (!(object instanceof DataNetwork)) {
+            if (!(msg instanceof Message)) {
                 return;
             }
-            DataNetwork dataNetwork = (DataNetwork) object;
+            
+            Message message = (Message) msg;
+            String ip = getRemoteAddress(ctx);
+            
+            // Lấy TempDataClient hoặc Player từ attachment
             TempDataClient tempDataClient = null;
-            Object o = connection.getObjectRepresent();
-            if (o instanceof TempDataClient) {
-                tempDataClient = (TempDataClient) o;
-            } else if (o instanceof Player) {
-                Player player = (Player) o;
+            Object attachment = ctx.channel().attr(NettyConnection.ATTACHMENT_KEY).get();
+            
+            if (attachment instanceof TempDataClient) {
+                tempDataClient = (TempDataClient) attachment;
+            } else if (attachment instanceof Player) {
+                Player player = (Player) attachment;
                 tempDataClient = player.dataClient;
             }
+            
             if (tempDataClient != null) {
                 if (tempDataClient.executor.getQueue().size() > 100) {
                     return;
                 }
+                
+                // Xử lý message trong executor (giống logic cũ)
                 tempDataClient.executor.execute(() -> {
-                    Controller.gI().onMessage(connection, new Message(dataNetwork.cmd, dataNetwork.data));
+                    try {
+                        NettyConnection connection = new NettyConnection(ctx.channel());
+                        // Convert Message sang NetworkMessage để tương thích với Controller
+                        com.girlkun.network.io.Message networkMessage = 
+                                new com.girlkun.network.io.Message(message.getCommand(), message.getData());
+                        Controller.gI().onMessage(connection, networkMessage);
+                    } catch (Exception e) {
+                        ServerLog.gI().logException(e, ServerListener.class, "Lỗi xử lý message");
+                    }
                 });
             }
         } catch (Exception e) {
             ServerLog.gI().logException(e, ServerListener.class, "Lỗi nhận dữ liệu từ client");
+        } finally {
+            // Cleanup message
+            if (msg instanceof Message) {
+                ((Message) msg).dispose();
+            }
         }
     }
 
     @Override
-    public void disconnected(final Connection connection) {
-        this.executorDisconnected.submit(() -> {
-            ServerListener.this.handleDisconnected(connection);
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        // Tương đương với disconnected() trong KryoNet
+        super.channelInactive(ctx);
+        
+        executorDisconnected.submit(() -> {
+            handleDisconnected(ctx);
         });
     }
 
-    private void handleDisconnected(Connection connection) {
+    private void handleDisconnected(ChannelHandlerContext ctx) {
         String ip = null;
         try {
-            if (connection.getObjectRepresent() instanceof Player) {
-                Player player = (Player) connection.getObjectRepresent();
+            Object attachment = ctx.channel().attr(NettyConnection.ATTACHMENT_KEY).get();
+            
+            if (attachment instanceof Player) {
+                Player player = (Player) attachment;
                 player.locker.await();
                 PlayerRepo.savePlayer(player);
                 ClientManager.removePlayer(player);
@@ -90,8 +127,8 @@ public class ServerListener extends Listener {
                 PoolExecutor.free(player.dataClient.executor);
                 ip = player.dataClient.ip;
                 player.dispose();
-            } else if (connection.getObjectRepresent() instanceof TempDataClient) {
-                TempDataClient dataClient = (TempDataClient) connection.getObjectRepresent();
+            } else if (attachment instanceof TempDataClient) {
+                TempDataClient dataClient = (TempDataClient) attachment;
                 ip = dataClient.ip;
                 PoolExecutor.free(dataClient.executor);
                 dataClient.dispose();
@@ -100,11 +137,26 @@ public class ServerListener extends Listener {
             e.printStackTrace();
             ServerLog.gI().logException(e, ServerListener.class, "Lỗi disconnected");
         } finally {
+            NettyConnection connection = new NettyConnection(ctx.channel());
             ClientManager.removeConnection(connection);
             IpManager.subCountIp(ip);
-            connection.setObjectRepresent(null);
-            connection.close();
+            ctx.channel().attr(NettyConnection.ATTACHMENT_KEY).set(null);
+            ctx.close();
         }
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
+        ServerLog.gI().logException(cause, ServerListener.class, "Exception trong channel");
+        ctx.close();
+    }
+
+    /**
+     * Lấy IP address từ ChannelHandlerContext
+     */
+    private String getRemoteAddress(ChannelHandlerContext ctx) {
+        InetSocketAddress addr = (InetSocketAddress) ctx.channel().remoteAddress();
+        return addr != null ? addr.getHostString() : "unknown";
     }
 }
 
