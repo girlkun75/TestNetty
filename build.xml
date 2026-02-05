@@ -70,4 +70,22 @@
     nbproject/build-impl.xml file. 
 
     -->
+
+    <!-- Chạy High Performance Netty Server (mặc định port 8007) -->
+    <target name="run-server" depends="compile" description="Run HighPerformanceNettyServer">
+        <j2seproject1:java classname="com.girlkun.test.HighPerformanceNettyServer">
+            <customize>
+                <arg line="${application.args}"/>
+            </customize>
+        </j2seproject1:java>
+    </target>
+
+    <!-- Chạy High Performance Client (mặc định localhost 8007) -->
+    <target name="run-client" depends="compile" description="Run HighPerformanceClient">
+        <j2seproject1:java classname="com.girlkun.test.HighPerformanceClient">
+            <customize>
+                <arg line="${application.args}"/>
+            </customize>
+        </j2seproject1:java>
+    </target>
 </project>
